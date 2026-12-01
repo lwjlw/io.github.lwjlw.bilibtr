@@ -64,6 +64,13 @@ public final class CdnRacer {
      */
     private static final double PROBE_SWITCH_MARGIN = 1.2;
     /**
+     * 候选列表最多保留多少条（按 host+path 去重后）。
+     *
+     * 正常情况下 = 节点数 × 清晰度数，只有几十条；这个上限只是兜底，
+     * 防止某些异常来源把列表撑到几百条（2026-12-01 实测攒到 645 条）。
+     */
+    private static final int MAX_CANDIDATES_KEPT = 64;
+    /**
      * 自动测速选定的节点在这么久内一直有效。
      *
      * 为什么需要"记住一个决定"：`switchAllowed()` 的驻留/频率是**闸门**，
@@ -470,16 +477,23 @@ public final class CdnRacer {
                     lastCands = new java.util.ArrayList<>(cands);
                 } else {
                     // 同一个视频：**并集**（不同清晰度/不同来源给的候选不一样）
+                    //
+                    // ⚠️ 去重键必须是 **host + path**，不能用整条 URL：
+                    //    B站 每次 playurl 都会换签名（`V=...&deadline=...&upsig=...`），
+                    //    按整条 URL 去重永远命中不了 → 一次播放能攒到 645 条、同一 host 约 50 条
+                    //    （2026-12-01 实测 `btr-cands.txt` 448KB）→ 选路/探测/写文件都变慢。
+                    //    同 host+path 视为同一份内容 → **用新签名原位覆盖**（保持列表顺序稳定）。
                     java.util.List<String> merged = new java.util.ArrayList<>(lastCands);
                     for (String u : cands) {
-                        boolean dup = false;
-                        for (String v : merged) {
-                            if (v.equals(u)) {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (!dup) merged.add(u);
+                        int idx = indexOfHostPath(merged, u);
+                        if (idx >= 0) merged.set(idx, u);
+                        else merged.add(u);
+                    }
+                    // 兜底：正常情况下 host×清晰度 只有几十条；超过 64 条说明有异常来源，
+                    // 截断避免无界增长（截掉的是尾部、最不常用的）。
+                    if (merged.size() > MAX_CANDIDATES_KEPT) {
+                        merged = new java.util.ArrayList<>(
+                                merged.subList(0, MAX_CANDIDATES_KEPT));
                     }
                     lastCands = merged;
                 }
@@ -990,6 +1004,33 @@ public final class CdnRacer {
     }
 
     // ------------------------------------------------------------------ 小工具
+
+    /**
+     * 找"同 host + 同 path"的条目下标（签名不同但指向同一份内容）；没有返回 -1。
+     *
+     * 为什么不比较整条 URL：B站 每次 playurl 都会换签名，整条比较永远去不掉重。
+     */
+    private static int indexOfHostPath(List<String> list, String url) {
+        String h = Recon.hostOf(url);
+        String p = pathOfUrl(url);
+        if (h == null || p == null) return -1;
+        for (int i = 0; i < list.size(); i++) {
+            String v = list.get(i);
+            if (h.equals(Recon.hostOf(v)) && p.equals(pathOfUrl(v))) return i;
+        }
+        return -1;
+    }
+
+    /** 只取 URL 的 path 部分（不解析 query，不做正则；非法 URL 返回 null）。 */
+    private static String pathOfUrl(String u) {
+        if (u == null) return null;
+        int s = u.indexOf("://");
+        if (s < 0) return null;
+        int p = u.indexOf('/', s + 3);
+        if (p < 0) return null;
+        int q = u.indexOf('?', p);
+        return q < 0 ? u.substring(p) : u.substring(p, q);
+    }
 
     private static String keyOf(List<String> urls) {
         List<String> hosts = new ArrayList<>();
