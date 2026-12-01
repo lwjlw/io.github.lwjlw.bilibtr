@@ -1,7 +1,7 @@
 # BiliBTR
 
-**为哔哩哔哩官方安卓客户端提供多 CDN 并发加速的 LSPosed 模块。**
-**An LSPosed module that accelerates video playback in the official Bilibili Android client via multi-CDN concurrent range downloading.**
+**为哔哩哔哩官方安卓客户端提供多 CDN 并发加速的 LSPosed 模块。主要解决境外用户观看B站视频的卡顿问题。**
+**An LSPosed module that accelerates video playback in the official Bilibili Android client via multi-CDN concurrent range downloading. It mainly addresses stuttering when watching Bilibili videos from overseas.**
 
 ![Platform](https://img.shields.io/badge/Platform-Android%2012%2B-green.svg)
 ![Framework](https://img.shields.io/badge/Framework-LSPosed%20(API%20102)-blue.svg)
