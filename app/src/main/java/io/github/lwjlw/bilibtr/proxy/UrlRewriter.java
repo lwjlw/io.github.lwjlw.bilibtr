@@ -36,6 +36,9 @@ public final class UrlRewriter {
      */
     public static String proxyUrl(String original, String poolId) {
         if (original == null || original.length() < 16) return null;
+        // ★ 2026-12-01：先解包"我们的代理地址被换回 CDN 主机名"的形态（见 unwrapProxy）
+        original = unwrapProxy(original);
+        if (original == null || original.length() < 16) return null;
         if (original.startsWith("http://127.0.0.1")) return null;
         if (!Recon.isVideoByteUrl(original)) return null;
         int port = LocalProxy.ensureStarted();
@@ -122,6 +125,7 @@ public final class UrlRewriter {
             if (p < 0) break;
             int j = scanEnd(s, p);
             String plain = unescapeJson(s.substring(p, j));
+            plain = unwrapProxy(plain);        // 同 proxyUrl：候选池里也不能留嵌套地址
             if (Recon.isVideoByteUrl(plain) && !out.contains(plain)) out.add(plain);
             i = j;
         }
@@ -196,5 +200,47 @@ public final class UrlRewriter {
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * **解包"自我嵌套"的代理地址**（2026-12-01 的 0 KB/s 故障之一）。
+     *
+     * B站 会把它拿到的媒体地址的主机名**换回 CDN 域名**再交回给我们
+     * （实测日志：`[REWRITE] orig=http://upos-sz-mirrorali.bilivideo.com/media?k=*&u=*`）。
+     * 那个地址的 path 是我们的 `/media`、query 里是 `u=<base64 原始地址>`。
+     * 如果照普通媒体地址处理，就会**再包一层** → 代理最后拿 `/media?...`
+     * 去请求 CDN → CDN 回 959 / Apache 400 → 一样是 0 字节。
+     *
+     * 所以：只要看到 `path == /media` 且带 `u=`，就把 `u=` 解出来当原始地址。
+     * 解不出来就原样返回（宁可不改，也不要把地址改坏）。
+     */
+    static String unwrapProxy(String url) {
+        try {
+            if (url == null || url.length() < 16) return url;
+            int q = url.indexOf('?');
+            if (q < 0) return url;
+            int slash = url.lastIndexOf('/', q);
+            if (slash < 0 || !"/media".equals(url.substring(slash, q))) return url;
+            String b64 = null;
+            for (String kv : url.substring(q + 1).split("&")) {
+                if (kv.startsWith("u=")) {
+                    b64 = kv.substring(2);
+                    break;
+                }
+            }
+            if (b64 == null || b64.length() < 16) return url;
+            StringBuilder sb = new StringBuilder(b64);
+            while (sb.length() % 4 != 0) sb.append('=');
+            byte[] raw = Base64.decode(sb.toString(), Base64.URL_SAFE);
+            String inner = new String(raw, StandardCharsets.UTF_8);
+            if (!inner.startsWith("http://") && !inner.startsWith("https://")) return url;
+            if (Recon.first("REWRITE:UNWRAP", Recon.sanitize(inner))) {
+                Recon.note("REWRITE:UNWRAP", "地址被换掉了主机名 → 解包回真实地址 "
+                        + Recon.sanitize(inner));
+            }
+            return inner;
+        } catch (Throwable t) {
+            return url;
+        }
     }
 }

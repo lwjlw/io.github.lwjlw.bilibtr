@@ -10,6 +10,9 @@ import java.util.Deque;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
 import io.github.lwjlw.bilibtr.recon.Recon;
 
 /**
@@ -42,6 +45,8 @@ public final class UpstreamPool {
         public OutputStream out;
         public String host;
         public int port;
+        /** 这条连接是否跑在 TLS 上（2026-12-01 加：B站 开始给 https 媒体地址）。 */
+        public boolean tls;
         /** 本响应结束后是否允许复用（由响应头决定）。 */
         public boolean reusable;
         /** 是否是从池里拿到的（用于日志统计）。 */
@@ -61,14 +66,30 @@ public final class UpstreamPool {
     private UpstreamPool() {
     }
 
-    private static String key(String host, int port) {
-        return host + ":" + port;
+    private static String key(String host, int port, boolean tls) {
+        return host + ":" + port + (tls ? "/tls" : "");
     }
 
-    /** 拿一条连接：优先复用，没有就新建。 */
+    /** 拿一条连接：优先复用，没有就新建（明文）。 */
     public static Conn acquire(String host, int port, int connectTimeoutMs, int soTimeoutMs)
             throws IOException {
-        Deque<Conn> dq = IDLE.get(key(host, port));
+        return acquire(host, port, connectTimeoutMs, soTimeoutMs, false);
+    }
+
+    /**
+     * 拿一条连接：优先复用，没有就新建。
+     *
+     * @param tls true = 先做 TLS 握手再用（https 上游）。
+     *
+     * ## 为什么要加 TLS（2026-12-01 的实际故障）
+     * B站 开始返回 `https://` 的媒体地址。本类原来只会**裸 Socket 发明文 HTTP**，
+     * `https` 仅把端口换成 443 —— 明文发到 TLS 端口上，服务器要么直接 RST
+     * （Java 报 `Software caused connection abort`），要么不响应（`Read timed out`），
+     * 结果是**所有 https 流 0 字节**。现在按 scheme 包一层 `SSLSocket`。
+     */
+    public static Conn acquire(String host, int port, int connectTimeoutMs, int soTimeoutMs,
+                               boolean tls) throws IOException {
+        Deque<Conn> dq = IDLE.get(key(host, port, tls));
         if (dq != null) {
             for (Conn c = dq.pollFirst(); c != null; c = dq.pollFirst()) {
                 if (System.currentTimeMillis() - c.idleSince > IDLE_TIMEOUT_MS
@@ -92,12 +113,30 @@ public final class UpstreamPool {
         Conn c = new Conn();
         c.host = host;
         c.port = port;
-        c.sock = new Socket();
-        c.sock.setTcpNoDelay(true);
-        c.sock.connect(new InetSocketAddress(host, port), connectTimeoutMs);
-        c.sock.setSoTimeout(soTimeoutMs);
-        c.in = new BufferedInputStream(c.sock.getInputStream(), 16384);
-        c.out = c.sock.getOutputStream();
+        c.tls = tls;
+        Socket raw = new Socket();
+        raw.setTcpNoDelay(true);
+        raw.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+        raw.setSoTimeout(soTimeoutMs);
+        Socket s = raw;
+        if (tls) {
+            // 只做证书链校验，**不做主机名校验**：B站 的 CDN 大量走 CNAME
+            //（例如 ...bilivideo.com → ...kunluncan.com），强制主机名匹配容易误杀。
+            // 注意 `SSLSocketFactory.getDefault()` 的静态返回类型是 `SocketFactory`，
+            // 必须强转才能用 `createSocket(Socket,String,int,boolean)` 这个重载。
+            SSLSocketFactory f = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            SSLSocket ssl = (SSLSocket) f.createSocket(raw, host, port, true);
+            ssl.setUseClientMode(true);
+            try {
+                ssl.setSoTimeout(soTimeoutMs);
+            } catch (Throwable ignored) {
+            }
+            ssl.startHandshake();
+            s = ssl;
+        }
+        c.sock = s;
+        c.in = new BufferedInputStream(s.getInputStream(), 16384);
+        c.out = s.getOutputStream();
         c.reused = false;
         return c;
     }
@@ -144,7 +183,7 @@ public final class UpstreamPool {
             return false;
         }
         c.idleSince = System.currentTimeMillis();
-        Deque<Conn> dq = IDLE.computeIfAbsent(key(c.host, c.port), k -> new ArrayDeque<>());
+        Deque<Conn> dq = IDLE.computeIfAbsent(key(c.host, c.port, c.tls), k -> new ArrayDeque<>());
         synchronized (dq) {
             if (dq.size() >= MAX_IDLE_PER_HOST) {
                 c.close();

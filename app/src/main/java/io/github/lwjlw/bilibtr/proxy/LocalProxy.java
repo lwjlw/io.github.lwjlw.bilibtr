@@ -281,8 +281,9 @@ public final class LocalProxy {
             }
 
             URL u = new URL(upUrl);
-            int upPort = u.getPort() > 0 ? u.getPort() : ("https".equalsIgnoreCase(u.getProtocol()) ? 443 : 80);
-            upstream = UpstreamPool.acquire(u.getHost(), upPort, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+            boolean upTls = "https".equalsIgnoreCase(u.getProtocol());
+            int upPort = u.getPort() > 0 ? u.getPort() : (upTls ? 443 : 80);
+            upstream = UpstreamPool.acquire(u.getHost(), upPort, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, upTls);
             UpstreamPool.noteReuse(upstream);
 
             // 原样转发请求（签名 query 必须一字不动），只换 Host、强制短连接

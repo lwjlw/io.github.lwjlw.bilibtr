@@ -327,22 +327,25 @@ public final class ConfigServer {
             }
 
             String resp;
-            if (path.startsWith("/config")) {
+            // ⚠️ 路由一律用 **equals**（最稳），不再用 startsWith。
+            //   2026-12-01 的 0 KB/s 故障就是这里：
+            //   `"/ping".startsWith("/pin")` 为 true → 界面每秒 ping 一次，
+            //   就每秒执行一次 `pin("")`（恢复自动）→ 每秒 clearAll 预读缓存 + 丢弃连接池，
+            //   结果只要界面开着，播放就是 0 字节。和 §17 ① 的 `/speed` 吃掉 `/speedtest`
+            //   是同一类坑，**第二次**出现 → 以后新增接口也只许用 equals。
+            if (path.equals("/config")) {
                 resp = configText();
-            } else if (path.startsWith("/stats")) {
+            } else if (path.equals("/stats")) {
                 resp = statsJson;
-            } else if (path.startsWith("/info")) {
+            } else if (path.equals("/info")) {
                 resp = infoJson();
-            } else if (path.startsWith("/speedtest")) {
-                // ⚠️ **必须排在 /speed 前面**。
-                // 曾经把 `/speed` 写在前面且用 startsWith 匹配 →
-                // `/speedtest` 也被它吃掉了，结果界面上点"测速"**一个节点都没有数值**
-                // （请求返回 ok，但测速根本没执行；stDone/stTotal 一直是 0）。
+            } else if (path.equals("/ping")) {
+                resp = "ok\n";
+            } else if (path.equals("/speedtest")) {
                 CdnRacer.speedTestAll();
                 resp = "ok\n";
             } else if (path.equals("/speed")) {
                 // 调试/联动用：/speed?v=3 强制 3x，v=0 表示跟随 B站
-                // 注意这里是 **equals**，不要再让前缀匹配误伤别的路径。
                 float v = 0f;
                 try {
                     v = Float.parseFloat(queryParam(query, "v"));
@@ -350,13 +353,13 @@ public final class ConfigServer {
                 }
                 PlaySpeed.setOverride(v);
                 resp = "ok\n";
-            } else if (path.startsWith("/pin")) {
+            } else if (path.equals("/pin")) {
                 CdnRacer.pin(queryParam(query, "h"));
                 resp = "ok\n";
-            } else if (path.startsWith("/auto")) {
+            } else if (path.equals("/auto")) {
                 CdnRacer.setAuto(!"0".equals(queryParam(query, "on")));
                 resp = "ok\n";
-            } else if (path.startsWith("/toast")) {
+            } else if (path.equals("/toast")) {
                 // 调试用：`/toast?m=测试` —— 用来确认"提示开关打开后到底能不能弹出来"。
                 // 受 `toast=` 开关约束（关着的时候什么都不做，日志里会看到 TOAST:SHOW 不出现）。
                 ToastNotifier.show(queryParam(query, "m"));

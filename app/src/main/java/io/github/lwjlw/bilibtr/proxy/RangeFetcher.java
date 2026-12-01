@@ -264,11 +264,11 @@ public final class RangeFetcher {
             long t0 = System.currentTimeMillis();
             try {
                 URL u = new URL(url);
-                int port = u.getPort() > 0 ? u.getPort()
-                        : ("https".equalsIgnoreCase(u.getProtocol()) ? 443 : 80);
+                boolean tls = "https".equalsIgnoreCase(u.getProtocol());
+                int port = u.getPort() > 0 ? u.getPort() : (tls ? 443 : 80);
                 c.pc = UpstreamPool.acquire(u.getHost(), port,
                         LIGHT.get() ? LIGHT_CONNECT_MS : CONNECT_TIMEOUT_MS,
-                        LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS);
+                        LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS, tls);
                 UpstreamPool.noteReuse(c.pc);
                 c.pc.out.write(buildRequest("GET", u, headers, start, end)
                         .getBytes(StandardCharsets.ISO_8859_1));
@@ -425,10 +425,11 @@ public final class RangeFetcher {
         LAST_PART_ERR.remove();
         try {
             URL u = new URL(url);
-            int port = u.getPort() > 0 ? u.getPort() : ("https".equalsIgnoreCase(u.getProtocol()) ? 443 : 80);
+            boolean tls = "https".equalsIgnoreCase(u.getProtocol());
+            int port = u.getPort() > 0 ? u.getPort() : (tls ? 443 : 80);
             c = UpstreamPool.acquire(u.getHost(), port,
                     LIGHT.get() ? LIGHT_CONNECT_MS : CONNECT_TIMEOUT_MS,
-                    LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS);
+                    LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS, tls);
             UpstreamPool.noteReuse(c);
             c.out.write(buildRequest("GET", u, headers, start, end)
                     .getBytes(StandardCharsets.ISO_8859_1));
