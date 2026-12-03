@@ -39,7 +39,11 @@ public final class StallWatcher {
             long prev = lastStalls;
             lastStalls = stalls;
             if (stalls <= 0) return;                // 没卡
-            if (prev < 0 || stalls <= prev) return; // 只在"又卡了一次"时动作
+            // ★ 第一次拿到非 0 值也算"又卡了一次"（2026-12-03）。
+            //   以前要求 `prev >= 0 && stalls > prev`，于是"从 -1 直接到 3"的第一次
+            //   永远不触发；如果之后一直维持在 3（不再增长），就**永远不换节点**。
+            boolean increased = prev < 0 ? true : stalls > prev;
+            if (!increased) return;
             if (bps <= 0) return;                   // 没有流量 → 不是在放
             if (!PlaySpeed.hasPlayer()) return;     // 没有播放器实例
             if (CdnRacer.lastUrl() == null) return; // 还没见过媒体流

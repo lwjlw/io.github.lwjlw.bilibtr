@@ -171,7 +171,7 @@ fun SettingsScreen(activity: ComponentActivity) {
             }
 
             // ---------------- 节点选择 ----------------
-            NodeCard(info)
+            NodeCard(info, infoJson)
 
             // ---------------- 总开关 ----------------
             Card {
@@ -301,15 +301,21 @@ fun SettingsScreen(activity: ComponentActivity) {
  * 节点卡片：自动开关 + 一键测速（全部候选）+ 结果列表（点一下切过去）。
  */
 @Composable
-private fun NodeCard(info: JSONObject?) {
+private fun NodeCard(info: JSONObject?, infoRaw: String) {
     var stDone by remember { mutableStateOf(0) }
     var stTotal by remember { mutableStateOf(0) }
     var auto by remember { mutableStateOf(true) }
     var pinned by remember { mutableStateOf("") }
     var hosts by remember { mutableStateOf<List<Triple<String, String, Boolean>>>(emptyList()) }
 
-    // 从轮询来的 info 同步状态
-    LaunchedEffect(info?.optLong("stAt"), info?.optString("activeHost"), info?.optString("pinned")) {
+    // 从轮询来的 info 同步状态。
+    //
+    // ⚠️ key 必须是**整份 info**（2026-12-03 修）：以前 key 是
+    //   `stAt / activeHost / pinned`，而测速过程中变的是 **stDone** ——
+    //   stAt 不变 → LaunchedEffect 不重跑 → 进度永远停在开始那一帧：
+    //   按钮一直显示"测速中 0/13"且不可点，节点列表也一直不刷新。
+    //   用 infoRaw 做 key，每秒的轮询都会同步一次。
+    LaunchedEffect(infoRaw) {
         if (info != null) {
             auto = info.optBoolean("auto", true)
             pinned = info.optString("pinned").orEmpty()

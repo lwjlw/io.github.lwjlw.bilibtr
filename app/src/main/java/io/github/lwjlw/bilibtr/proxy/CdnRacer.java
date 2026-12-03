@@ -546,7 +546,7 @@ public final class CdnRacer {
             }
 
             // ⓪.6 **自动测速的结论**：探测明确更快（≥1.2×）→ 换过去（用户要求：测速选最快）
-            String probePick = tryProbeSwitch(anchor, "自动测速");
+            String probePick = tryProbeSwitch(current, cands, "自动测速");
             if (probePick != null) {
                 noteUsed(probePick, current);
                 return probePick;
@@ -792,15 +792,17 @@ public final class CdnRacer {
      * 4. 过 {@link #switchAllowed}（15 秒驻留 + 每分钟 ≤4 次）。
      *
      * @return 换过去的完整地址；null = 不需要换 / 不允许换
+     * @param current 本次请求的上游地址（**必须按它来换 host**，见下面的警告）
+     * @param cands   本次请求自己的候选（按 host 有探测分）
      * @param reason 这次决策的来源（"进视频" / "stall" / …），只用于日志与 Toast 文案
      */
-    private static String tryProbeSwitch(String anchor, String reason) {
+    private static String tryProbeSwitch(String current, List<String> cands, String reason) {
         try {
-            List<String> cands = lastCands;
-            if (cands.size() < 2) return null;
+            if (cands == null || cands.size() < 2) return null;
             if (pinHost != null || !autoMode) return null;
             HostBps best = bestProbe(cands);
             if (best == null) return null;
+            String anchor = Recon.hostOf(current);
             String curHost = activeHost != null ? activeHost : anchor;
             if (curHost != null && curHost.equals(best.host)) {
                 // 探测确认"现在这条路就是最快的" → 给这个决定续期。
@@ -830,7 +832,13 @@ public final class CdnRacer {
                 }
                 return null;
             }
-            String u = urlWithHost(cands, best.host);
+            // ⚠️ **必须用 current 换 host**（2026-12-03 修）：
+            //    `lastCands` 是**视频级**候选池（音频/不同清晰度混在一起，见 resolve 里的
+            //    `isVideoStream` 分支）。早先这里用 `urlWithHost(lastCands, best.host)`，
+            //    按 host 从池里捞出的可能是**别的流**的整条 URL —— 音频请求被换成视频地址，
+            //    播放器拿视频字节当音频解码 → **声音直接消失**。
+            //    现在只换 host、path/query 一律保持当前请求的。
+            String u = CdnCandidates.swapHost(current, best.host);
             if (u == null) return null;
 
             markSwitch();
@@ -868,12 +876,13 @@ public final class CdnRacer {
     public static String selectByProbe(String reason) {
         String base = lastUrl;
         String anchor = base == null ? null : Recon.hostOf(base);
-        boolean switched = tryProbeSwitch(anchor, reason) != null;
+        boolean switched = tryProbeSwitch(base, lastCands, reason) != null;
         if (!switched && Recon.first("AUTO:NO-SWITCH", reason)) {
             Recon.note("AUTO:NO-SWITCH", "本轮自动测速（" + reason
                     + "）没有换节点：当前 " + shortHost(activeHost) + " 已是最优或未达门槛");
         }
-        return switched ? urlWithHost(lastCands, autoHost) : null;
+        // 同样只换 host、保持这条流的 path/query（不要再从候选池里捞）
+        return switched && base != null ? CdnCandidates.swapHost(base, autoHost) : null;
     }
 
     /** 候选里"除 anchor 外卖真实实测最好的"。**只认真实流量，不认探测。** */

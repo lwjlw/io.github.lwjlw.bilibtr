@@ -63,6 +63,8 @@ public final class RangeFetcher {
     }
     private static final int READ_TIMEOUT_MS = 20000;
     private static final int DEFAULT_RETRIES = 2;
+    /** 上游 3xx 最多跟随几次（防重定向环）。 */
+    private static final int MAX_REDIRECTS = 3;
     private static final int BUF = 64 * 1024;
     /**
      * 最近一次单片抓取失败的原因（HTTP 状态 / 内容区间不符 / 超时……）。
@@ -152,18 +154,22 @@ public final class RangeFetcher {
 
         long written = 0;
         try {
-            writeStreamHeaders(clientOut, start, end, c0.total, c0.contentType);
+            try {
+                writeStreamHeaders(clientOut, start, end, c0.total, c0.contentType);
+            } catch (java.io.IOException ce) {
+                throw new ClientGone(ce);     // 客户端已断开，不是上游的错
+            }
             byte[] buf = new byte[BUF];
             long remain = c0.contentLength;
             while (remain > 0) {
                 int r = c0.pc.in.read(buf, 0, (int) Math.min(buf.length, remain));
                 if (r <= 0) break;
-                clientOut.write(buf, 0, r);
+                writeClient(clientOut, buf, 0, r);
                 remain -= r;
                 written += r;
-                if ((written & 0x3FFFF) < r) clientOut.flush();
+                if ((written & 0x3FFFF) < r) flushClient(clientOut);
             }
-            clientOut.flush();
+            flushClient(clientOut);
             if (remain != 0) {
                 Recon.note("PROXY:STREAM-ABORT", "首片短读 剩 " + remain + "B");
                 noteFail();
@@ -213,9 +219,9 @@ public final class RangeFetcher {
                     }
                     long remainCap = end - (cur.start - 1);        // 硬上限：绝不多写
                     int w = (int) Math.min(cur.data.length, remainCap);
-                    clientOut.write(cur.data, 0, w);
+                    writeClient(clientOut, cur.data, 0, w);
                     written += w;
-                    clientOut.flush();
+                    flushClient(clientOut);
                     if (cur.launchedAt > 0) {
                         pieceMsSum += System.currentTimeMillis() - cur.launchedAt;
                         pieceDone++;
@@ -227,11 +233,43 @@ public final class RangeFetcher {
             noteOk();
             return STREAM_OK;
         } catch (Throwable t) {
+            // ★ 客户端主动断开（拖动/暂停/切清晰度）**不算上游失败**（2026-12-03）。
+            //   以前这里一律 noteFail() → 连续 3 次就降级 120 秒走单连接；
+            //   播放器一拖动就可能连续断开几次 → 被误判成"链路坏了" → 越用越慢。
+            if (t instanceof ClientGone) {
+                Recon.note("PROXY:CLIENT-GONE", "客户端提前断开（已写 " + written
+                        + "B）→ 不计入降级");
+                return STREAM_ABORTED;
+            }
             noteFail();
             Recon.note("PROXY:STREAM-ERR", String.valueOf(t) + " 已写 " + written + "B");
             return written == 0 ? STREAM_NOT_STARTED : STREAM_ABORTED;
         } finally {
             c0.finish();
+        }
+    }
+
+    /** 客户端写失败的专用异常：用来把"播放器断开"和"上游失败"分开。 */
+    private static final class ClientGone extends java.io.IOException {
+        ClientGone(Throwable cause) {
+            super(cause);
+        }
+    }
+
+    private static void writeClient(OutputStream out, byte[] b, int off, int len)
+            throws ClientGone {
+        try {
+            out.write(b, off, len);
+        } catch (java.io.IOException e) {
+            throw new ClientGone(e);
+        }
+    }
+
+    private static void flushClient(OutputStream out) throws ClientGone {
+        try {
+            out.flush();
+        } catch (java.io.IOException e) {
+            throw new ClientGone(e);
         }
     }
 
@@ -260,6 +298,11 @@ public final class RangeFetcher {
         boolean consumed;
 
         static Conn open(String url, Map<String, String> headers, long start, long end) {
+            return open(url, headers, start, end, 0);
+        }
+
+        static Conn open(String url, Map<String, String> headers, long start, long end,
+                         int redirects) {
             Conn c = new Conn();
             long t0 = System.currentTimeMillis();
             try {
@@ -281,6 +324,7 @@ public final class RangeFetcher {
                 long clen = -1;
                 boolean connClose = false;
                 boolean chunked = false;
+                String location = null;
                 String line;
                 while ((line = readLine(c.pc.in)) != null && !line.isEmpty()) {
                     String low = line.toLowerCase(Locale.US);
@@ -290,11 +334,24 @@ public final class RangeFetcher {
                     if (low.startsWith("content-length:")) clen = parseLong(v, -1);
                     else if (low.startsWith("content-range:")) cr = v;
                     else if (low.startsWith("content-type:")) c.contentType = v;
+                    else if (low.startsWith("location:")) location = v;
                     else if (low.startsWith("connection:")) {
                         connClose = v.toLowerCase(Locale.US).contains("close");
                     } else if (low.startsWith("transfer-encoding:")) {
                         chunked = v.toLowerCase(Locale.US).contains("chunked");
                     }
+                }
+                // ★ 上游 3xx 要跟随（2026-12-03）。B站 的部分 CDN 会 302 到另一个 host，
+                //   以前这里直接抛 "status 302" 当失败 → 换节点/起播都会莫名失败。
+                if (status >= 300 && status < 400 && location != null) {
+                    UpstreamPool.discard(c.pc);
+                    if (redirects >= MAX_REDIRECTS) {
+                        throw new IllegalStateException("too many redirects");
+                    }
+                    String next = new URL(new URL(url), location).toString();
+                    Recon.note("PROXY:REDIRECT", "上游 " + status + " → 跟随到 "
+                            + Recon.sanitize(next));
+                    return open(next, headers, start, end, redirects + 1);
                 }
                 if (status != 206) throw new IllegalStateException("status " + status);
                 if (parseCrBound(cr, 0) != start || parseCrBound(cr, 1) != end) {
@@ -420,6 +477,11 @@ public final class RangeFetcher {
     }
 
     private static Part fetchPartOnce(String url, Map<String, String> headers, long start, long end) {
+        return fetchPartOnce(url, headers, start, end, 0);
+    }
+
+    private static Part fetchPartOnce(String url, Map<String, String> headers, long start, long end,
+                                      int redirects) {
         UpstreamPool.Conn c = null;
         long t0 = System.currentTimeMillis();
         LAST_PART_ERR.remove();
@@ -443,6 +505,7 @@ public final class RangeFetcher {
             String ctype = null;
             boolean connClose = false;
             boolean chunked = false;
+            String location = null;
             String line;
             while ((line = readLine(c.in)) != null && !line.isEmpty()) {
                 String low = line.toLowerCase(Locale.US);
@@ -452,11 +515,20 @@ public final class RangeFetcher {
                 if (low.startsWith("content-length:")) contentLength = parseLong(v, -1);
                 else if (low.startsWith("content-range:")) cr = v;
                 else if (low.startsWith("content-type:")) ctype = v;
+                else if (low.startsWith("location:")) location = v;
                 else if (low.startsWith("connection:")) {
                     connClose = v.toLowerCase(Locale.US).contains("close");
                 } else if (low.startsWith("transfer-encoding:")) {
                     chunked = v.toLowerCase(Locale.US).contains("chunked");
                 }
+            }
+            // 上游 3xx：跟随（同 Conn.open，详见那里的注释）
+            if (status >= 300 && status < 400 && location != null) {
+                UpstreamPool.discard(c);
+                if (redirects >= MAX_REDIRECTS) throw new IllegalStateException("too many redirects");
+                String next = new URL(new URL(url), location).toString();
+                Recon.note("PROXY:REDIRECT", "上游 " + status + " → 跟随到 " + Recon.sanitize(next));
+                return fetchPartOnce(next, headers, start, end, redirects + 1);
             }
             if (status != 206) throw new IllegalStateException("status " + status);
             if (parseCrBound(cr, 0) != start || parseCrBound(cr, 1) != end) {

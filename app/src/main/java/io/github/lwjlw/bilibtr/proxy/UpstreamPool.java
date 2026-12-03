@@ -3,10 +3,14 @@ package io.github.lwjlw.bilibtr.proxy;
 import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -114,9 +118,11 @@ public final class UpstreamPool {
         c.host = host;
         c.port = port;
         c.tls = tls;
-        Socket raw = new Socket();
-        raw.setTcpNoDelay(true);
-        raw.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+        // ★ 地址逐个尝试、**IPv4 优先**（2026-12-03）。
+        //   以前用 `new InetSocketAddress(host, port)` → 只取 DNS 的第一个地址；
+        //   CDN 常常同时有 AAAA，某些网络（校园网/部分移动网络）IPv6 不通 →
+        //   连接一直等到超时，表现为"视频卡住/0 字节"。逐个试 + IPv4 优先能绕开。
+        Socket raw = connectAny(host, port, connectTimeoutMs);
         raw.setSoTimeout(soTimeoutMs);
         Socket s = raw;
         if (tls) {
@@ -139,6 +145,47 @@ public final class UpstreamPool {
         c.out = s.getOutputStream();
         c.reused = false;
         return c;
+    }
+
+    /**
+     * 解析全部地址、**IPv4 优先**、逐个尝试直到连上（总耗时不超过 connectTimeoutMs）。
+     *
+     * 为什么要这么做：`new InetSocketAddress(host, port)` 只会用解析结果里的**第一个**地址。
+     * CDN 往往同时有 AAAA 记录，而校园网/部分移动网络的 IPv6 实际不通 ——
+     * 一旦先拿到 IPv6，就会一直等到连接超时（表现为"卡住 / 0 字节"）。
+     */
+    private static Socket connectAny(String host, int port, int connectTimeoutMs) throws IOException {
+        InetAddress[] all = InetAddress.getAllByName(host);
+        List<InetAddress> ordered = new ArrayList<>(all.length);
+        for (InetAddress a : all) {
+            if (a instanceof Inet4Address) ordered.add(a);
+        }
+        for (InetAddress a : all) {
+            if (!(a instanceof Inet4Address)) ordered.add(a);
+        }
+        long deadline = System.currentTimeMillis() + Math.max(1, connectTimeoutMs);
+        IOException last = null;
+        for (InetAddress a : ordered) {
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) break;
+            Socket s = new Socket();
+            try {
+                s.setTcpNoDelay(true);
+                s.connect(new InetSocketAddress(a, port), (int) Math.min(left, Integer.MAX_VALUE));
+                if (Recon.first("POOL:CONNECT", a.getHostAddress())) {
+                    Recon.note("POOL:CONNECT", host + " → " + a.getHostAddress()
+                            + (a instanceof Inet4Address ? "（IPv4）" : "（IPv6）"));
+                }
+                return s;
+            } catch (IOException e) {
+                last = e;
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        throw last != null ? last : new IOException("no address for " + host);
     }
 
     /**

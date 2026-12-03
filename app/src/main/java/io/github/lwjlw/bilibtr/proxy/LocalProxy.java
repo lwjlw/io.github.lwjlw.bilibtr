@@ -47,6 +47,8 @@ public final class LocalProxy {
     private static final int CONNECT_TIMEOUT_MS = 8000;
     private static final int READ_TIMEOUT_MS = 20000;
     private static final int BUF = 64 * 1024;
+    /** 单次请求超过这么大（8MB）就强制至少 2 条并发（见 handle 里的说明）。 */
+    private static final long BIG_BLOCK_BYTES = 8L * 1024 * 1024L;
     /** `proxy-stats.txt` 超过这么大就裁剪（只留尾部若干行），避免无限增长。 */
     private static final long STATS_MAX_BYTES = 256 * 1024;
     /** 裁剪后保留的行数。 */
@@ -172,6 +174,22 @@ public final class LocalProxy {
             //（大陆 8 + 海外 4 全在表里）。谁实测快用谁，不做地理偏好。
             // 没有候选 id 时也照样能跑（靠换 host 变体）。
             String pick = CdnRacer.resolve(queryParam(target, "id"), original, headers);
+            // ★ 硬保险（2026-12-03）：任何选路分支都**不许把「别的流」的地址交出去**。
+            //   候选池是视频级的（音频/不同清晰度混在一起），历史上按 host 从池里匹配
+            //   会让音频请求拿到视频的整条 URL → 播放器把视频字节当音频解码 → 没声音。
+            //   这里按 path 做最后一道校验：不一致就退回本次请求自己的地址，代价只是这一次不换节点。
+            if (pick != null && !pick.equals(original)) {
+                String wantPath = pathOf(original);
+                String gotPath = pathOf(pick);
+                if (wantPath != null && gotPath != null && !wantPath.equals(gotPath)) {
+                    if (Recon.first("CDN:STREAM-GUARD", gotPath)) {
+                        Recon.note("CDN:STREAM-GUARD", "选路给出了别的流的地址（" + gotPath
+                                + " ≠ " + wantPath + "，host=" + Recon.hostOf(pick)
+                                + "）→ 已退回本请求的地址");
+                    }
+                    pick = original;
+                }
+            }
             if (pick != null && !pick.equals(original)) {
                 upUrl = mergeExtraParams(pick, target);
                 if (!Recon.hostOf(original).equals(Recon.hostOf(upUrl))
@@ -247,6 +265,12 @@ public final class LocalProxy {
                     int concMax = ProxyConfig.concurrency();
                     double tgt = CdnRacer.targetBps(upUrl) * PlaySpeed.activeSpeed();
                     int conc = ConnSpeed.desired(tgt, concMax);
+                    // ★ 大块请求强制并发（2026-12-03）：播放器 seek / 起播时会一次要几十 MB，
+                    //   如果控制器只给 1 条（低码率、或刚降级过），单连接拉 40MB 实测要 19 秒，
+                    //   播放器早就超时重试了。视频流的大块至少开 2 条。
+                    if (len >= BIG_BLOCK_BYTES && conc < 2 && CdnRacer.isVideoStream(upUrl)) {
+                        conc = 2;
+                    }
                     if (conc > 1 && len >= ProxyConfig.minSplit() && !RangeFetcher.degraded()) {
                         long t0s = SystemClock.elapsedRealtime();
                         int rc = RangeFetcher.streamRange(upUrl, headers, cr[0], cr[1], conc, 0L, out);

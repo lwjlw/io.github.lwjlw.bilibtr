@@ -204,7 +204,10 @@ public final class SpeedSession {
                     smp.netError = callLong(tracker, "getNetError");
                     smp.bufferTime = callLong(tracker, "getBufferTime", 0L);
                     // 卡顿口径：每分钟缓冲次数 + 掉帧率
-                    smp.bufferPerMin = callLong(tracker, "getMinuteBufferCount");
+                    // ⚠️ getMinuteBufferCount() 是 **float**（如 0.6/分），
+                    //    必须按 float 读再四舍五入，否则 0.6 会被截成 0 → 永远"不卡"。
+                    float bpm = callFloat(tracker, "getMinuteBufferCount");
+                    smp.bufferPerMin = bpm < 0 ? -1 : Math.round(bpm);
                     LAST_STALLS = smp.bufferPerMin;
                     LAST_BUFFER = smp.bufferTime;
                 }
@@ -262,6 +265,35 @@ public final class SpeedSession {
                 Recon.note("SPEED:CALLFAIL", method + " -> " + t);
             }
             return -1;
+        }
+    }
+
+    /**
+     * 按 float 读一个方法（2026-12-03 加）。
+     *
+     * 为什么需要：`getMinuteBufferCount()` 返回的是 **float**，
+     * 用 `longValue()` 读会把 0.6 截成 **0** —— 于是"每分钟卡顿 0.6 次"看起来是"没卡"，
+     * {@code StallWatcher} 的 `stalls <= 0` 永远放过 → 自动换节点从不触发。
+     */
+    private static float callFloat(Object target, String method, Object... args) {
+        try {
+            java.lang.reflect.Method m = find(target.getClass(), method, args.length);
+            if (m == null) {
+                if (Recon.first("SPEED:NOMETHOD", method)) {
+                    Recon.note("SPEED:NOMETHOD", method + " 在 " + target.getClass().getSimpleName()
+                            + " 上不存在（参数个数 " + args.length + "）");
+                }
+                return -1f;
+            }
+            m.setAccessible(true);
+            Object r = m.invoke(target, args);
+            if (r instanceof Number) return ((Number) r).floatValue();
+            return -1f;
+        } catch (Throwable t) {
+            if (Recon.first("SPEED:CALLFAIL", method)) {
+                Recon.note("SPEED:CALLFAIL", method + " -> " + t);
+            }
+            return -1f;
         }
     }
 
